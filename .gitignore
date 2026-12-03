@@ -1,5 +1,9 @@
 # Dependencies (if any)
 node_modules/
+tests/fixtures/tailwind.css
+test-results/
+playwright-report/
+.playwright-browsers/
 
 # System
 .DS_Store

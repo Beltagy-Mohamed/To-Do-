@@ -512,7 +512,7 @@ let state = {
     viewMode: 'Daily',
     selectedCategory: 'Essence',
     language: 'en',
-    timer: { active: false, timeLeft: 1500, taskId: null, interval: null },
+    timer: { active: false, timeLeft: 1500, taskId: null, interval: null, deadline: null, remainingMs: 1500000 },
     athkarCounts: {},
     tasbihCounts: {},
     athkarMode: 'morning',
@@ -530,99 +530,160 @@ document.addEventListener('DOMContentLoaded', () => {
     setupEventListeners();
 
     // 3. Set Language (Renders UI)
-    const storedLang = localStorage.getItem('beltagy_lang');
-    setLanguage(storedLang || 'en');
+    setLanguage(state.language, false);
 
     // 4. Set Theme
-    const storedTheme = localStorage.getItem('beltagy_theme');
-    setTheme(storedTheme || 'dark');
+    setTheme(state.theme, false);
 
     // 5. Update UI
-    repairState(); // Self-healing
     updateStats();
     initCategoryDock();
     initAmbientVisuals();
     startReminderService(); // Start checking for reminders
 
 });
-function repairState() {
-    // Force valid category
-    if (!CATEGORIES[state.selectedCategory] && state.selectedCategory !== 'All') {
-
-        state.selectedCategory = 'Essence';
-    }
-    // Force valid viewMode if stuck
-    if (!['Daily', 'Weekly', 'Athkar', 'Tasbih', 'Kahf', 'Mushaf'].includes(state.viewMode)) {
-        state.viewMode = 'Daily';
-    }
-    saveLocalData();
-}
-
+let storageBlocked = false;
+let storageReadFailed = false;
 function loadLocalData() {
     try {
-        const todosRaw = localStorage.getItem('beltagy_todos');
-        state.todos = todosRaw ? JSON.parse(todosRaw) : [];
-    } catch (e) {
-
-        state.todos = [];
+        const saved = TaskStorage.read();
+        applySnapshot(saved);
+        storageBlocked = false;
+        storageReadFailed = false;
+        document.getElementById('storage-recovery')?.remove();
+        return true;
+    } catch (error) {
+        storageBlocked = true;
+        storageReadFailed = true;
+        showStorageRecovery('Saved data could not be loaded or migrated. Changes are not saved. Existing storage has not been replaced.');
+        return false;
     }
+}
 
-    try {
-        const prefsRaw = localStorage.getItem('beltagy_prefs');
-        const prefs = prefsRaw ? JSON.parse(prefsRaw) : {};
-        if (prefs.appName) state.appName = prefs.appName;
-        if (prefs.selectedCategory) state.selectedCategory = prefs.selectedCategory;
-    } catch (e) {  }
-
-    try {
-        const ibadahRaw = localStorage.getItem('beltagy_ibadah');
-        state.ibadah = ibadahRaw ? JSON.parse(ibadahRaw) : { kahf: [], athkar: {}, tasbih: {} };
-    } catch (e) {
-        state.ibadah = { kahf: [], athkar: {}, tasbih: {} };
-    }
-
-    try {
-        const countsRaw = localStorage.getItem('beltagy_counts');
-        const counts = countsRaw ? JSON.parse(countsRaw) : {};
-        state.athkarCounts = counts.athkar || {};
-        state.tasbihCounts = counts.tasbih || {};
-    } catch (e) {
-        state.athkarCounts = {};
-        state.tasbihCounts = {};
-    }
-
-    // Migration: Personal/Ideas -> Essence
-    let migrated = false;
-    state.todos.forEach(t => {
-        if (t.category === 'Ideas' || t.category === 'Personal') {
-            t.category = 'Essence';
-            migrated = true;
-        }
-    });
-    if (state.selectedCategory === 'Ideas' || state.selectedCategory === 'Personal') {
-        state.selectedCategory = 'Essence';
-        migrated = true;
-    }
-    if (migrated) saveLocalData();
+function applySnapshot(saved) {
+    state.todos = saved.todos;
+    state.appName = saved.prefs.appName;
+    state.selectedCategory = saved.prefs.selectedCategory;
+    state.ibadah = saved.ibadah;
+    state.athkarCounts = saved.counts.athkar;
+    state.tasbihCounts = saved.counts.tasbih;
+    state.language = saved.language;
+    state.theme = saved.theme;
 }
 
 function saveLocalData() {
-    localStorage.setItem('beltagy_todos', JSON.stringify(state.todos));
-    localStorage.setItem('beltagy_prefs', JSON.stringify({
-        appName: state.appName,
-        selectedCategory: state.selectedCategory
-    }));
-    localStorage.setItem('beltagy_ibadah', JSON.stringify(state.ibadah));
-    localStorage.setItem('beltagy_counts', JSON.stringify({
-        athkar: state.athkarCounts,
-        tasbih: state.tasbihCounts
-    }));
+    if (storageBlocked) return false;
+    try {
+        TaskStorage.write(snapshotFromState());
+        document.getElementById('storage-recovery')?.remove();
+        return true;
+    } catch (error) {
+        storageBlocked = true;
+        showStorageRecovery('Changes are not saved. Storage may be full or unavailable. Keep this tab open to retry saving, or download a private backup.');
+        return false;
+    }
+}
+
+function snapshotFromState() {
+    return {
+        version: 1,
+        todos: state.todos,
+        prefs: { appName: state.appName, selectedCategory: state.selectedCategory },
+        ibadah: state.ibadah,
+        counts: { athkar: state.athkarCounts, tasbih: state.tasbihCounts },
+        language: state.language,
+        theme: state.theme
+    };
+}
+
+function downloadStorageBackup() {
+    try {
+        const backup = TaskStorage.backup();
+        backup.unsaved = storageReadFailed ? null : snapshotFromState();
+        const url = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' }));
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = 'b-task-private-backup.json';
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+        return true;
+    } catch (error) {
+        showStorageRecovery('Private backup could not be created. Changes are not saved. Reset is blocked; allow storage access and retry.');
+        return false;
+    }
+}
+
+function retryStorageSave() {
+    if (storageReadFailed) {
+        if (!loadLocalData()) return;
+        setLanguage(state.language, false);
+        setTheme(state.theme, false);
+        updateStats();
+    } else {
+        storageBlocked = false;
+        if (!saveLocalData()) return;
+    }
+    render();
+}
+
+function resetLocalData() {
+    if (!confirm('Download a private backup before reset? Cancel keeps all data.')) return;
+    if (!downloadStorageBackup()) return;
+    if (!confirm('Only continue if you saved the private backup. Replace the current snapshot with empty local data? Cancel keeps all data.')) return;
+    const empty = TaskStorage.defaults();
+    try { TaskStorage.write(empty); }
+    catch (error) {
+        showStorageRecovery('Reset failed; changes are not saved. Existing storage has not been replaced.');
+        return;
+    }
+    closeTimer();
+    cancelMushafPlayback();
+    applySnapshot(empty);
+    storageBlocked = false;
+    storageReadFailed = false;
+    document.getElementById('storage-recovery')?.remove();
+    setLanguage(state.language, false);
+    setTheme(state.theme, false);
+    updateStats();
+}
+
+function showStorageRecovery(message) {
+    document.getElementById('storage-recovery')?.remove();
+    const panel = document.createElement('section');
+    panel.id = 'storage-recovery';
+    panel.className = 'relative z-50 p-4 bg-amber-100 text-slate-900 border border-amber-500';
+    panel.setAttribute('role', 'alert');
+    const text = document.createElement('p');
+    text.textContent = message;
+    panel.appendChild(text);
+    const actions = {
+        'Retry saving': retryStorageSave,
+        'Download private backup': downloadStorageBackup,
+        'Reset local data': resetLocalData
+    };
+    Object.entries(actions).forEach(([label, action]) => {
+        const button = document.createElement('button');
+        button.textContent = label;
+        button.className = 'm-2 px-3 py-2 border rounded-lg';
+        button.onclick = action;
+        panel.appendChild(button);
+    });
+    document.body.prepend(panel);
 }
 
 // --- Window Functions ---
 window.handleInputKey = (e) => {
-    if (e.key === 'Enter') addTodo();
+    const input = document.getElementById('todo-input');
+    const isVisible = input.getClientRects().length > 0 && getComputedStyle(input).visibility === 'visible';
+    if (e.key === 'Enter' && !e.isComposing && e.target === input && isVisible && !visibleModal()) {
+        e.preventDefault();
+        addTodo();
+    }
 };
+
+function visibleModal() {
+    return ['stats-modal', 'timer-modal'].some(id => !document.getElementById(id).classList.contains('hidden'));
+}
 
 window.toggleReminderPanel = () => {
     const panel = document.getElementById('reminder-panel');
@@ -630,7 +691,7 @@ window.toggleReminderPanel = () => {
     if (panel.classList.contains('hidden')) {
         panel.classList.remove('hidden');
         bell.classList.add('fill-current', 'text-indigo-500');
-        if (Notification.permission !== 'granted' && Notification.permission !== 'denied') {
+        if (window.Notification && Notification.permission !== 'granted' && Notification.permission !== 'denied') {
             Notification.requestPermission();
         }
     } else {
@@ -644,6 +705,7 @@ window.clearReminder = () => {
     if (el) el.value = '';
 };
 window.addTodo = async () => {
+    if (visibleModal() || storageBlocked) return;
     const input = document.getElementById('todo-input');
     const text = input.value.trim();
     if (!text) return;
@@ -664,12 +726,12 @@ window.addTodo = async () => {
     const colorClass = CATEGORIES[category].color;
 
     state.todos.unshift({
-        id: Date.now().toString(),
+        id: crypto.randomUUID(),
         text,
         completed: false,
         category: category,
         colorClass,
-        viewMode: 'Daily', // Force to be a daily task
+        viewMode: state.viewMode === 'Weekly' ? 'Weekly' : 'Daily',
         createdAt: new Date(),
         reminderTime: reminderTime,
         reminded: false
@@ -677,11 +739,10 @@ window.addTodo = async () => {
 
     // Auto-switch to rendering tasks if we are in a different mode
     if (state.viewMode === 'Athkar' || state.viewMode === 'Tasbih' || state.viewMode === 'Kahf' || state.viewMode === 'Mushaf') {
-        state.viewMode = 'Daily';
         switchView('Daily'); // Updates UI buttons
     }
 
-    saveLocalData();
+    if (!saveLocalData()) return;
     input.value = '';
     
     // Clear and hide reminder panel
@@ -707,6 +768,7 @@ window.toggleTodo = async (id) => {
 };
 
 window.deleteTodo = async (id) => {
+    if (state.timer.taskId === id) closeTimer();
     state.todos = state.todos.filter(t => t.id !== id);
     saveLocalData();
     render();
@@ -714,6 +776,7 @@ window.deleteTodo = async (id) => {
 };
 
 window.switchView = (mode) => {
+    if (state.viewMode === 'Mushaf' && mode !== 'Mushaf') cancelMushafPlayback();
     state.viewMode = mode;
     const VIEW_COLORS = {
         'Daily': 'bg-indigo-500 text-white shadow-lg shadow-indigo-500/20',
@@ -732,12 +795,6 @@ window.switchView = (mode) => {
         }
     });
     
-    // Stop audio if leaving Mushaf view
-    if (mode !== 'Mushaf' && typeof mushafAudio !== 'undefined' && mushafAudio) {
-        mushafAudio.pause();
-        mushafPlaying = false;
-    }
-    
     render();
 };
 
@@ -747,19 +804,19 @@ window.toggleTheme = () => {
     setTheme(state.theme === 'dark' ? 'light' : 'dark');
 };
 
-function setTheme(mode) {
+function setTheme(mode, persist = true) {
     state.theme = mode;
-    localStorage.setItem('beltagy_theme', mode);
+    if (persist) saveLocalData();
     if (mode === 'dark') document.documentElement.classList.add('dark');
     else document.documentElement.classList.remove('dark');
 }
 
-function setLanguage(lang) {
+function setLanguage(lang, persist = true) {
     // If invalid lang, fallback to en
     if (!TRANSLATIONS[lang]) lang = 'en';
 
     state.language = lang;
-    localStorage.setItem('beltagy_lang', lang);
+    if (persist) saveLocalData();
     const t = TRANSLATIONS[lang];
     const isRTL = lang === 'ar';
     document.documentElement.setAttribute('dir', isRTL ? 'rtl' : 'ltr');
@@ -806,10 +863,14 @@ function render() {
         list.innerHTML = '';
         const t = TRANSLATIONS[state.language];
 
+        document.getElementById('empty-state').classList.add('hidden');
+
         if (state.viewMode === 'Athkar') { renderAthkar(list); return; }
         if (state.viewMode === 'Tasbih') { renderTasbih(list); return; }
         if (state.viewMode === 'Kahf') { renderKahf(list); return; }
         if (state.viewMode === 'Mushaf') { renderMushaf(list); return; }
+
+        list.className = 'w-full max-w-2xl space-y-3';
 
         // Filter by View Mode (Daily/Weekly)
         let filtered = state.todos.filter(t => t.viewMode === state.viewMode);
@@ -870,7 +931,7 @@ function render() {
 
                 el.innerHTML = `
     <div class="flex items-center gap-4">
-                    <button onclick="toggleTodo('${todo.id}')" 
+                    <button data-task-action="toggle" aria-label="${todo.completed ? 'Reopen task' : 'Complete task'}"
                         class="w-6 h-6 rounded-full border-2 flex items-center justify-center transition-all duration-300 ${todo.completed
                         ? 'bg-emerald-500 border-emerald-500'
                         : 'border-slate-400 hover:border-slate-600 dark:border-slate-500 dark:hover:border-white'
@@ -879,9 +940,7 @@ function render() {
                     </button>
                     
                     <div class="flex-1 min-w-0">
-                        <p class="text-lg font-bold break-words leading-relaxed ${todo.completed ? 'text-slate-600 dark:text-slate-500 line-through decoration-slate-400' : 'text-slate-900 dark:text-slate-100'}">
-                            ${todo.text}
-                        </p>
+                        <p data-task-text class="text-lg font-bold break-words leading-relaxed ${todo.completed ? 'text-slate-600 dark:text-slate-500 line-through decoration-slate-400' : 'text-slate-900 dark:text-slate-100'}"></p>
                         ${reminderHtml}
                         <p class="text-[12px] text-slate-600 dark:text-slate-400 flex items-center gap-2 mt-1 font-bold opacity-80">
                             <span class="text-sm">${(CATEGORIES[todo.category] && CATEGORIES[todo.category].icon) || ' '}</span>
@@ -890,15 +949,20 @@ function render() {
                     </div>
 
                     <div class="flex items-center gap-1 opacity-100">
-                         ${!todo.completed ? `<button onclick="openTimer('${todo.id}')" class="p-2 text-slate-500 dark:text-slate-400 hover:text-indigo-500 hover:bg-indigo-500/10 rounded-lg transition-colors" title="Focus Mode">
+                         ${!todo.completed ? `<button data-task-action="focus" class="p-2 text-slate-500 dark:text-slate-400 hover:text-indigo-500 hover:bg-indigo-500/10 rounded-lg transition-colors" title="Focus Mode">
                             <i data-lucide="play" class="w-5 h-5 rtl-flip"></i> 
                         </button>` : ''}
-                        <button onclick="deleteTodo('${todo.id}')" class="p-2 text-slate-500 dark:text-slate-400 hover:text-red-500 hover:bg-red-500/10 rounded-lg transition-colors">
+                        <button data-task-action="delete" aria-label="Delete task" class="p-2 text-slate-500 dark:text-slate-400 hover:text-red-500 hover:bg-red-500/10 rounded-lg transition-colors">
                             <i data-lucide="trash-2" class="w-5 h-5"></i>
                         </button>
                     </div>
                 </div >
     `;
+                el.querySelector('[data-task-text]').textContent = todo.text;
+                el.querySelector('[data-task-action="toggle"]').onclick = () => toggleTodo(todo.id);
+                el.querySelector('[data-task-action="delete"]').onclick = () => deleteTodo(todo.id);
+                const focus = el.querySelector('[data-task-action="focus"]');
+                if (focus) focus.onclick = () => openTimer(todo.id);
                 return el;
             };
 
@@ -973,7 +1037,7 @@ class="flex items-center gap-2 px-6 py-2 rounded-full border transition-all ${is
             <i data-lucide="${isMorning ? 'sun' : 'moon'}" class="w-5 h-5"></i>
             <span class="text-sm font-bold">${isMorning ? t.morningAthkar : t.eveningAthkar}</span>
         </button>
-    <button onclick="(() => { state.athkarCounts = {}; render(); })()" class="text-xs text-slate-400 hover:text-white flex items-center gap-2">
+    <button onclick="resetAthkar()" class="text-xs text-slate-400 hover:text-white flex items-center gap-2">
         <i data-lucide="rotate-ccw" class="w-3 h-3"></i> ${t.resetCounts}
     </button>
 `;
@@ -1197,6 +1261,8 @@ function initCategoryDock() {
     }
 }
 function setupEventListeners() {
+    window.addEventListener('focus', refreshTimer);
+    document.addEventListener('visibilitychange', refreshTimer);
     const nameInput = document.getElementById('app-name-input');
     if (nameInput) {
         nameInput.addEventListener('input', debounce((e) => {
@@ -1441,37 +1507,59 @@ window.switchStatsTab = (tab) => {
 window.openTimer = (todoId) => {
     const todo = state.todos.find(t => t.id === todoId);
     if (!todo) return;
-    state.timer.active = false; state.timer.timeLeft = 1500; state.timer.taskId = todoId;
-    if (state.timer.interval) clearInterval(state.timer.interval);
+    stopTimer();
+    state.timer.timeLeft = 1500; state.timer.remainingMs = 1500000; state.timer.taskId = todoId;
+    document.getElementById('stats-modal').classList.add('hidden');
     document.getElementById('timer-modal').classList.remove('hidden');
     document.getElementById('timer-task-text').innerText = todo.text;
     updateTimerDisplay();
+    document.getElementById('timer-toggle-btn').focus();
 }
 window.closeTimer = () => {
-    state.timer.active = false;
-    if (state.timer.interval) clearInterval(state.timer.interval);
+    stopTimer();
+    state.timer.taskId = null;
     document.getElementById('timer-modal').classList.add('hidden');
+    document.getElementById('todo-input').focus();
 }
 window.toggleTimerState = () => {
-    state.timer.active = !state.timer.active;
-    const btn = document.getElementById('timer-toggle-btn');
     if (state.timer.active) {
-        btn.innerHTML = '<i data-lucide="pause" class="w-8 h-8 fill-current"></i>';
-        lucide.createIcons();
-        state.timer.interval = setInterval(() => {
-            if (state.timer.timeLeft > 0) { state.timer.timeLeft--; updateTimerDisplay(); }
-            else { clearInterval(state.timer.interval); state.timer.active = false; btn.innerHTML = '<i data-lucide="play" class="w-8 h-8 fill-current translate-x-1"></i>'; lucide.createIcons(); }
-        }, 1000);
+        refreshTimer();
+        stopTimer();
     } else {
+        if (!state.timer.taskId || state.timer.remainingMs <= 0) return;
+        state.timer.active = true;
+        state.timer.deadline = Date.now() + state.timer.remainingMs;
         clearInterval(state.timer.interval);
-        btn.innerHTML = '<i data-lucide="play" class="w-8 h-8 fill-current translate-x-1"></i>';
-        lucide.createIcons();
+        state.timer.interval = setInterval(refreshTimer, 250);
     }
+    updateTimerDisplay();
+}
+function stopTimer() {
+    state.timer.active = false;
+    clearInterval(state.timer.interval);
+    state.timer.interval = null;
+    state.timer.deadline = null;
+    updateTimerDisplay();
+}
+function refreshTimer() {
+    if (!state.timer.active) return;
+    state.timer.remainingMs = Math.max(0, state.timer.deadline - Date.now());
+    state.timer.timeLeft = Math.ceil(state.timer.remainingMs / 1000);
+    if (state.timer.remainingMs === 0) stopTimer();
+    else updateTimerDisplay();
 }
 function updateTimerDisplay() {
     const m = Math.floor(state.timer.timeLeft / 60).toString().padStart(2, '0');
     const s = (state.timer.timeLeft % 60).toString().padStart(2, '0');
     document.getElementById('timer-display').innerText = `${m}:${s}`;
+    const btn = document.getElementById('timer-toggle-btn');
+    const icon = state.timer.active ? 'pause' : 'play';
+    btn.setAttribute('aria-label', state.timer.active ? 'Pause timer' : 'Start timer');
+    if (btn.dataset.icon !== icon) {
+        btn.dataset.icon = icon;
+        btn.innerHTML = `<i data-lucide="${icon}" class="w-8 h-8 fill-current ${state.timer.active ? '' : 'translate-x-1'}"></i>`;
+        if (window.lucide) lucide.createIcons();
+    }
 }
 
 // --- Debug Helpers moved to top ---
@@ -1551,7 +1639,7 @@ function triggerNotification(taskText) {
 function showToast(msg) {
     const toast = document.createElement('div');
     toast.className = 'fixed top-4 left-1/2 -translate-x-1/2 bg-indigo-600 text-white px-6 py-3 rounded-full shadow-2xl z-[100] animate-in slide-in-from-top flex items-center gap-2 font-bold';
-    toast.innerHTML = msg;
+    toast.textContent = msg;
     document.body.appendChild(toast);
     setTimeout(() => {
         toast.style.opacity = '0';
@@ -1573,6 +1661,7 @@ window.updateKhatmahProgress = (val) => {
 let currentMushafPage = 1;
 let mushafAudio = null;
 let mushafPlaying = false;
+const mushafPlayback = { page: null, index: 0, failed: false, pending: false, generation: 0 };
 let mushafCache = {};
 
 let surahListCache = null;
@@ -1641,6 +1730,7 @@ function updateKhatmahUI() {
 }
 
 function renderMushaf(list) {
+    cancelMushafPlayback();
     list.innerHTML = '';
     list.className = "w-full pb-32";
     
@@ -1699,12 +1789,12 @@ function renderMushaf(list) {
         </div>
 
         <div class="mt-8 pt-4 border-t border-slate-300 dark:border-slate-700 flex items-center justify-between gap-4">
-            <button onclick="changeMushafPage(1)" class="p-2 md:p-3 bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 rounded-full transition-all shadow">
+            <button onclick="changeMushafPage(1)" aria-label="Next Quran page" class="p-2 md:p-3 bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 rounded-full transition-all shadow">
                 <i data-lucide="chevron-right" class="w-6 h-6 text-slate-600 dark:text-slate-300"></i>
             </button>
             
             <div class="flex items-center gap-2 md:gap-4">
-                <button onclick="toggleMushafAudio()" id="btn-mushaf-audio" class="p-3 bg-emerald-100 dark:bg-emerald-900/30 text-emerald-600 dark:text-emerald-400 rounded-full hover:bg-emerald-200 dark:hover:bg-emerald-900/50 transition-all shadow">
+                <button onclick="toggleMushafAudio()" id="btn-mushaf-audio" aria-label="Play Quran audio" class="p-3 bg-emerald-100 dark:bg-emerald-900/30 text-emerald-600 dark:text-emerald-400 rounded-full hover:bg-emerald-200 dark:hover:bg-emerald-900/50 transition-all shadow">
                     <i data-lucide="play" class="w-6 h-6 fill-current"></i>
                 </button>
                 <div class="px-4 py-2 bg-slate-200 dark:bg-slate-800 rounded-xl font-bold text-slate-700 dark:text-slate-300 shadow-inner">
@@ -1712,12 +1802,17 @@ function renderMushaf(list) {
                 </div>
             </div>
             
-            <button onclick="changeMushafPage(-1)" class="p-2 md:p-3 bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 rounded-full transition-all shadow">
+            <button onclick="changeMushafPage(-1)" aria-label="Previous Quran page" class="p-2 md:p-3 bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 rounded-full transition-all shadow">
                 <i data-lucide="chevron-left" class="w-6 h-6 text-slate-600 dark:text-slate-300"></i>
             </button>
         </div>
     `;
     list.appendChild(container);
+    const audioStatus = document.createElement('p');
+    audioStatus.id = 'mushaf-audio-status';
+    audioStatus.setAttribute('role', 'status');
+    audioStatus.className = 'text-center text-sm text-amber-600';
+    container.appendChild(audioStatus);
     if (window.lucide) lucide.createIcons();
     
     updateKhatmahUI();
@@ -1725,6 +1820,7 @@ function renderMushaf(list) {
 }
 
 window.changeMushafPage = (delta) => {
+    cancelMushafPlayback();
     let newPage = currentMushafPage + delta;
     if (newPage < 1) newPage = 1;
     if (newPage > 604) newPage = 604;
@@ -1756,127 +1852,123 @@ window.changeMushafPage = (delta) => {
     saveLocalData();
     updateKhatmahUI();
     
-    if (mushafAudio) {
-        mushafAudio.pause();
-        mushafPlaying = false;
-        const btn = document.getElementById('btn-mushaf-audio');
-        if (btn) btn.innerHTML = '<i data-lucide="play" class="w-6 h-6 fill-current"></i>';
-        if (window.lucide) lucide.createIcons();
-    }
-    
     fetchMushafPage(currentMushafPage);
 };
 
-window.toggleMushafAudio = async () => {
+function updateMushafAudioUI(message = '') {
     const btn = document.getElementById('btn-mushaf-audio');
-    if (mushafPlaying && mushafAudio) {
-        mushafAudio.pause();
-        mushafPlaying = false;
-        btn.innerHTML = '<i data-lucide="play" class="w-6 h-6 fill-current"></i>';
+    if (btn) {
+        const icon = mushafPlayback.pending ? 'loader' : mushafPlaying ? 'pause' : 'play';
+        btn.innerHTML = `<i data-lucide="${icon}" class="w-6 h-6 ${mushafPlayback.pending ? 'animate-spin' : 'fill-current'}"></i>`;
+        btn.setAttribute('aria-label', mushafPlaying ? 'Pause Quran audio' : 'Play Quran audio');
         if (window.lucide) lucide.createIcons();
-    } else {
-        btn.innerHTML = '<i data-lucide="loader" class="w-6 h-6 animate-spin"></i>';
-        if (window.lucide) lucide.createIcons();
-        
-        try {
-            // Get ayahs from local offline data
-            const ayahs = QURAN_PAGES[currentMushafPage];
-            if (!ayahs) throw new Error("Page data missing");
-            
-            let currentAyahIndex = 0;
-            
-            const updatePlayBtn = () => {
-                const b = document.getElementById('btn-mushaf-audio');
-                if (b) {
-                    b.innerHTML = mushafPlaying ? '<i data-lucide="pause" class="w-6 h-6 fill-current"></i>' : '<i data-lucide="play" class="w-6 h-6 fill-current"></i>';
-                    if (window.lucide) lucide.createIcons();
-                }
-            };
-            
-            if (!mushafAudio) {
-                mushafAudio = document.createElement('audio');
-                mushafAudio.id = 'mushaf-audio-player';
-                mushafAudio.style.display = 'none';
-                mushafAudio.playsInline = true;
-                document.body.appendChild(mushafAudio);
-                mushafAudio.onended = () => {
-                    currentAyahIndex++;
-                    playNext();
-                };
-            }
-
-            const playNext = () => {
-                if (currentAyahIndex >= ayahs.length) {
-                    mushafPlaying = false;
-                    updatePlayBtn();
-                    return;
-                }
-                
-                document.querySelectorAll('.ayah-text').forEach(el => el.classList.remove('ayah-active', 'text-emerald-600', 'dark:text-emerald-400'));
-                const ayah = ayahs[currentAyahIndex];
-                const currentEl = document.getElementById(`ayah-${ayah.number}`);
-                if (currentEl) {
-                    currentEl.classList.add('ayah-active', 'text-emerald-600', 'dark:text-emerald-400');
-                    currentEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                }
-                
-                // Construct EveryAyah URL for Minshawi Mujawwad (001001.mp3 format)
-                const surahNum = String(ayah.surah.number).padStart(3, '0');
-                const ayahNum = String(ayah.numberInSurah).padStart(3, '0');
-                const audioUrl = `https://everyayah.com/data/Minshawy_Mujawwad_192kbps/${surahNum}${ayahNum}.mp3`;
-                
-                mushafAudio.src = audioUrl;
-                
-                if ('mediaSession' in navigator) {
-                    let logoUrl = window.location.origin + window.location.pathname.replace(/\/[^\/]*$/, '/') + 'logo.png';
-                    navigator.mediaSession.metadata = new MediaMetadata({
-                        title: `سورة ${ayah.surah.name}`,
-                        artist: 'المنشاوي (مجود)',
-                        album: `الآية ${ayah.numberInSurah} - الصفحة ${currentMushafPage}`,
-                        artwork: [
-                            { src: logoUrl, sizes: '512x512', type: 'image/png' }
-                        ]
-                    });
-                    navigator.mediaSession.setActionHandler('play', () => { 
-                        mushafAudio.play(); 
-                        mushafPlaying = true; 
-                        updatePlayBtn(); 
-                    });
-                    navigator.mediaSession.setActionHandler('pause', () => { 
-                        mushafAudio.pause(); 
-                        mushafPlaying = false; 
-                        updatePlayBtn(); 
-                    });
-                    navigator.mediaSession.setActionHandler('nexttrack', () => {
-                        mushafAudio.pause();
-                        currentAyahIndex++;
-                        playNext();
-                    });
-                    navigator.mediaSession.setActionHandler('previoustrack', () => {
-                        mushafAudio.pause();
-                        currentAyahIndex = Math.max(0, currentAyahIndex - 1);
-                        playNext();
-                    });
-                }
-                
-                mushafAudio.play().catch(e => {
-                    console.error("Audio play failed", e);
-                    mushafPlaying = false;
-                    updatePlayBtn();
-                });
-            };
-            
-            mushafPlaying = true;
-            btn.innerHTML = '<i data-lucide="pause" class="w-6 h-6 fill-current"></i>';
-            if (window.lucide) lucide.createIcons();
-            playNext();
-            
-        } catch (e) {
-            console.error('Audio failed', e);
-            btn.innerHTML = '<i data-lucide="play" class="w-6 h-6 fill-current"></i>';
-            if (window.lucide) lucide.createIcons();
-        }
     }
+    const status = document.getElementById('mushaf-audio-status');
+    if (status) status.textContent = message;
+    if ('mediaSession' in navigator) navigator.mediaSession.playbackState = mushafPlaying ? 'playing' : 'paused';
+}
+
+function clearAyahHighlight() {
+    document.querySelectorAll('.ayah-active').forEach(el => el.classList.remove('ayah-active', 'text-emerald-600', 'dark:text-emerald-400'));
+}
+
+function cancelMushafPlayback() {
+    mushafPlayback.generation++;
+    mushafPlayback.page = null;
+    mushafPlayback.index = 0;
+    mushafPlayback.failed = false;
+    mushafPlayback.pending = false;
+    mushafPlaying = false;
+    if (mushafAudio) {
+        mushafAudio.onended = null;
+        mushafAudio.onerror = null;
+        mushafAudio.pause();
+        mushafAudio.removeAttribute('src');
+        mushafAudio.load();
+    }
+    clearAyahHighlight();
+    updateMushafAudioUI();
+    if ('mediaSession' in navigator) {
+        ['play', 'pause', 'nexttrack', 'previoustrack'].forEach(action => navigator.mediaSession.setActionHandler(action, null));
+        navigator.mediaSession.metadata = null;
+    }
+}
+
+function failMushafAudio(generation) {
+    if (generation !== mushafPlayback.generation) return;
+    mushafPlayback.failed = true;
+    mushafPlayback.pending = false;
+    mushafPlaying = false;
+    updateMushafAudioUI('Audio unavailable. Press play to retry this verse.');
+}
+
+function setMushafMediaSession(ayah) {
+    if (!('mediaSession' in navigator)) return;
+    if (typeof MediaMetadata !== 'undefined') navigator.mediaSession.metadata = new MediaMetadata({
+        title: `سورة ${ayah.surah.name}`,
+        artist: 'المنشاوي (مجود)',
+        album: `الآية ${ayah.numberInSurah} - الصفحة ${currentMushafPage}`,
+        artwork: [{ src: new URL('logo.png', location.href).href, sizes: '512x512', type: 'image/png' }]
+    });
+    navigator.mediaSession.setActionHandler('play', () => { if (!mushafPlaying) toggleMushafAudio(); });
+    navigator.mediaSession.setActionHandler('pause', () => { if (mushafPlaying) toggleMushafAudio(); });
+    navigator.mediaSession.setActionHandler('nexttrack', () => { mushafPlayback.index++; playMushafVerse(); });
+    navigator.mediaSession.setActionHandler('previoustrack', () => { mushafPlayback.index = Math.max(0, mushafPlayback.index - 1); playMushafVerse(); });
+}
+
+async function playMushafVerse() {
+    if (state.viewMode !== 'Mushaf' || mushafPlayback.page !== currentMushafPage) return;
+    const generation = ++mushafPlayback.generation;
+    const ayah = QURAN_PAGES[currentMushafPage]?.[mushafPlayback.index];
+    if (!ayah) { cancelMushafPlayback(); return; }
+    if (!mushafAudio) {
+        mushafAudio = document.createElement('audio');
+        mushafAudio.id = 'mushaf-audio-player';
+        mushafAudio.style.display = 'none';
+        mushafAudio.playsInline = true;
+        document.body.appendChild(mushafAudio);
+    }
+    mushafAudio.onended = () => {
+        if (generation !== mushafPlayback.generation || !mushafPlaying) return;
+        mushafPlayback.index++;
+        playMushafVerse();
+    };
+    mushafAudio.onerror = () => { if (mushafAudio.error) failMushafAudio(generation); };
+    const audioUrl = `https://everyayah.com/data/Minshawy_Mujawwad_192kbps/${String(ayah.surah.number).padStart(3, '0')}${String(ayah.numberInSurah).padStart(3, '0')}.mp3`;
+    if (mushafAudio.src !== audioUrl) mushafAudio.src = audioUrl;
+    else if (mushafPlayback.failed || mushafAudio.error) mushafAudio.load();
+    mushafPlayback.failed = false;
+    mushafPlayback.pending = true;
+    mushafPlaying = true;
+    clearAyahHighlight();
+    const currentEl = document.getElementById(`ayah-${ayah.number}`);
+    currentEl?.classList.add('ayah-active', 'text-emerald-600', 'dark:text-emerald-400');
+    currentEl?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    updateMushafAudioUI();
+    setMushafMediaSession(ayah);
+    try {
+        await mushafAudio.play();
+        if (generation !== mushafPlayback.generation) return;
+        mushafPlayback.pending = false;
+        updateMushafAudioUI();
+    } catch (error) { failMushafAudio(generation); }
+}
+
+window.toggleMushafAudio = () => {
+    if (state.viewMode !== 'Mushaf') return;
+    if (mushafPlaying) {
+        mushafPlayback.generation++;
+        mushafPlaying = false;
+        mushafPlayback.pending = false;
+        mushafAudio?.pause();
+        updateMushafAudioUI();
+        return;
+    }
+    if (mushafPlayback.page !== currentMushafPage) {
+        mushafPlayback.page = currentMushafPage;
+        mushafPlayback.index = 0;
+    }
+    return playMushafVerse();
 };
 
 window.showTafsir = async (ayahNumber, surahNum, ayahInSurah) => {
